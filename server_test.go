@@ -108,6 +108,9 @@ rules:
 		var names []string
 		for _, tool := range res.Tools {
 			names = append(names, tool.Name)
+			if readOnly := tool.Annotations != nil && tool.Annotations.ReadOnlyHint; readOnly != (tool.Name == "policy") {
+				t.Errorf("tool %s has read-only hint %v", tool.Name, readOnly)
+			}
 		}
 		slices.Sort(names)
 		if !slices.Equal(names, []string{"policy", "run"}) {
@@ -143,6 +146,20 @@ rules:
 		}
 		if raw, _ := json.Marshal(res); strings.Contains(string(raw)+toolText(res), "hunter2") {
 			t.Fatal("policy result leaks an env value")
+		}
+	})
+
+	t.Run("policy without env or rules lists them as empty", func(t *testing.T) {
+		writeFile(t, policyFile, "path: [/bin]\n", 0o644)
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "policy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := res.StructuredContent.(map[string]any)
+		for _, key := range []string{"env", "rules"} {
+			if list, ok := view[key].([]any); !ok || len(list) != 0 {
+				t.Errorf("%s is %#v, want []", key, view[key])
+			}
 		}
 	})
 

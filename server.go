@@ -85,13 +85,14 @@ func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *ato
 			return nil, res, nil
 		})
 
-	mcp.AddTool(server, &mcp.Tool{Name: "policy", Description: policyDescription},
+	mcp.AddTool(server, &mcp.Tool{Name: "policy", Description: policyDescription, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, policyView, error) {
 			p, err := Load(policyFile)
 			if err != nil {
 				return nil, policyView{}, err
 			}
-			view := policyView{Path: p.Path, Env: slices.Sorted(maps.Keys(p.Env))}
+			view := policyView{Path: p.Path, Env: slices.AppendSeq([]string{}, maps.Keys(p.Env)), Rules: []ruleView{}}
+			slices.Sort(view.Env)
 			for _, r := range p.Rules {
 				view.Rules = append(view.Rules, ruleView{Name: r.Name, Dirs: r.Dirs, Programs: r.Programs, Timeout: r.Timeout.String()})
 			}
