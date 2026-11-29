@@ -92,6 +92,23 @@ sleep 30`, "marker")
 	}
 }
 
+func TestRunKillsWhatTheProgramLeftRunning(t *testing.T) {
+	cmd, dir := scriptCommand(t, scriptPolicy, `(sleep 1; echo alive > "$1") >/dev/null 2>&1 &
+echo started`, "marker")
+	start := time.Now()
+	res := run(t, cmd, 0, 1024)
+	if res.ExitCode != 0 || res.Output != "started\n" {
+		t.Fatalf("got exit %d output %q, want exit 0 output \"started\\n\"", res.ExitCode, res.Output)
+	}
+	if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+		t.Fatalf("Run returned after %s, want it back before the background child wakes", elapsed)
+	}
+	time.Sleep(time.Until(start.Add(2 * time.Second)))
+	if _, err := os.Stat(filepath.Join(dir, "marker")); err == nil {
+		t.Fatal("background child outlived the call")
+	}
+}
+
 func TestRunTimeoutIsCappedByTheRule(t *testing.T) {
 	policy := scriptPolicy + "    timeout: 300ms\n"
 	for _, requested := range []time.Duration{0, time.Hour} {

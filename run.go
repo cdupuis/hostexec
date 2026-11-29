@@ -48,6 +48,9 @@ func Run(ctx context.Context, c Command, timeout time.Duration, maxOutput int) (
 		return Result{}, err
 	}
 	_ = cmd.Wait()
+	// Wait returns once the program exits, but anything it left running in
+	// the background would otherwise outlive the call.
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 
 	exitCode := -1
 	if cmd.ProcessState != nil {
