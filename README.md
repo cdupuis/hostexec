@@ -113,6 +113,15 @@ The `dir` the agent passes is a path on the host. In a sandbox that mounts a hos
 
 `policy` returns the search path, the names of the `env` variables (not their values), and the rules. An agent should call it first.
 
-`run` takes `program`, `args`, `dir` and an optional `timeout_seconds`, which can shorten the rule's timeout but not extend it. It returns `exit_code`, `output` (the last 64 KiB of stdout and stderr together; change it with `--max-output`), `output_bytes`, `truncated`, `timed_out`, `duration_ms` and the `rule` that allowed the call. A refused call comes back as a tool error that says why.
+`run` takes `program`, `args`, `dir` and an optional `timeout_seconds`, which can shorten the rule's timeout but not extend it. It waits for the program and returns `exit_code`, `output` (the last 64 KiB of stdout and stderr together; change it with `--max-output`), `output_bytes`, `truncated`, `timed_out`, `duration_ms` and the `rule` that allowed the call. A refused call comes back as a tool error that says why.
+
+For a long build or test run, an MCP client may give up before the call returns. Start it as a job instead:
+
+- `start` takes the same arguments as `run`, and the policy decides it the same way. It returns at once with the job's `id`.
+- `poll` takes the `id` and an `offset` into the output: 0 the first time, then the `next_offset` of the previous poll, so each poll returns only new output, up to `--max-output` bytes. With `wait_seconds` (up to 60) it waits for the job to finish before answering. `more` is true when output past `next_offset` is already waiting. Once `state` is `exited`, `exit_code`, `timed_out` and `duration_ms` are set.
+- `cancel` stops a job and everything it started, and returns its final state.
+- `jobs` lists the jobs hostexec remembers.
+
+A job keeps the last MiB of its output; a poll from an offset that has since been dropped says how many bytes it skipped. At most 8 jobs run at once (`--max-jobs`). Finished jobs are forgotten after an hour, or when more than 100 have piled up. Jobs live in hostexec's memory, so they end when hostexec stops, with the same process-group kill as `run`.
 
 hostexec runs on macOS and Linux.

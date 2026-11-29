@@ -39,16 +39,103 @@ type ruleView struct {
 
 const runDescription = `Run a program on the host machine, not in this sandbox, and return its exit code and output.
 dir is an absolute path on the host. The host's policy decides which programs may run in which directories: call the policy tool first to see them.
-The program runs without a shell, with an empty stdin and a fixed environment. stdout and stderr are combined, and only the end is kept when the output is long.`
+The program runs without a shell, with an empty stdin and a fixed environment. stdout and stderr are combined, and only the end is kept when the output is long.
+For builds and test runs that take more than a few minutes, use start and poll instead.`
+
+const startDescription = `Start a program on the host machine, not in this sandbox, without waiting for it, and return a job id.
+Use it for builds and test runs that take minutes: follow the console output and get the exit code with poll, stop the job with cancel.
+Takes the same arguments as run, and the host's policy decides the same way.`
+
+const pollDescription = `Get a job's state and console output. Pass offset 0 the first time, then next_offset from the previous poll to get only new output.
+wait_seconds waits up to that long for the job to finish before answering. When more is true, output past next_offset is waiting: poll again right away.
+Once state is exited, exit_code, timed_out and duration_ms are set.`
+
+const cancelDescription = `Stop a running job and everything it started, and return its final state.`
+
+const jobsDescription = `List the jobs started with start that hostexec still remembers, running or finished, oldest first.`
 
 const policyDescription = `Show the host's policy: which programs the run tool may start in which host directories, where bare program names are looked up, and the names of the environment variables commands get. Call this before run.`
+
+type pollInput struct {
+	ID          string `json:"id" jsonschema:"job id from start"`
+	Offset      int64  `json:"offset,omitempty" jsonschema:"byte offset into the job's output to read from; next_offset of the previous poll"`
+	WaitSeconds int    `json:"wait_seconds,omitempty" jsonschema:"wait up to this many seconds, at most 60, for the job to finish before answering"`
+}
+
+type idInput struct {
+	ID string `json:"id" jsonschema:"job id from start"`
+}
+
+type jobInfo struct {
+	ID        string   `json:"id"`
+	Program   string   `json:"program"`
+	Args      []string `json:"args"`
+	Dir       string   `json:"dir"`
+	Path      string   `json:"path" jsonschema:"the program file that runs"`
+	Rule      string   `json:"rule" jsonschema:"name of the policy rule that allowed the job"`
+	StartedAt string   `json:"started_at"`
+	State     string   `json:"state" jsonschema:"running or exited"`
+	ExitCode  *int     `json:"exit_code,omitempty" jsonschema:"set once exited; -1 when the program was killed by a signal"`
+}
+
+type jobStatus struct {
+	ID           string `json:"id"`
+	State        string `json:"state" jsonschema:"running or exited"`
+	Output       string `json:"output" jsonschema:"stdout and stderr interleaved, from offset to next_offset"`
+	Offset       int64  `json:"offset" jsonschema:"byte offset of the first byte of output"`
+	NextOffset   int64  `json:"next_offset" jsonschema:"offset for the next poll"`
+	More         bool   `json:"more" jsonschema:"true when output past next_offset is already waiting"`
+	SkippedBytes int64  `json:"skipped_bytes,omitempty" jsonschema:"output before offset that was dropped, because a job keeps only its last MiB"`
+	OutputBytes  int64  `json:"output_bytes" jsonschema:"total bytes the job has written so far"`
+	ExitCode     *int   `json:"exit_code,omitempty" jsonschema:"set once exited; -1 when the program was killed by a signal"`
+	TimedOut     bool   `json:"timed_out,omitempty" jsonschema:"true when the job was killed for running too long"`
+	Cancelled    bool   `json:"cancelled,omitempty" jsonschema:"true when cancel stopped the job"`
+	DurationMS   int64  `json:"duration_ms" jsonschema:"run time so far, or in total once exited"`
+	Rule         string `json:"rule"`
+}
+
+func (j *job) info() jobInfo {
+	info := jobInfo{
+		ID: j.id, Program: j.req.Program, Args: j.req.Args, Dir: j.req.Dir,
+		Path: j.path, Rule: j.rule, StartedAt: j.started.UTC().Format(time.RFC3339), State: "running",
+	}
+	if info.Args == nil {
+		info.Args = []string{}
+	}
+	if j.exited() {
+		info.State = "exited"
+		info.ExitCode = &j.result.ExitCode
+	}
+	return info
+}
+
+func (j *job) status(offset int64, limit int) jobStatus {
+	exited := j.exited()
+	data, start, next, skipped := j.proc.out.readFrom(offset, limit, exited)
+	total, _ := j.proc.out.size()
+	st := jobStatus{
+		ID: j.id, State: "running", Output: data, Offset: start, NextOffset: next,
+		More: next < total, SkippedBytes: skipped, OutputBytes: total,
+		DurationMS: time.Since(j.started).Milliseconds(), Rule: j.rule,
+	}
+	if exited {
+		st.State = "exited"
+		st.ExitCode = &j.result.ExitCode
+		st.TimedOut = j.result.TimedOut
+		st.Cancelled = j.cancelled.Load()
+		st.DurationMS = j.result.DurationMS
+	}
+	return st
+}
 
 // newServer serves the run and policy tools. Once shutdown is done it
 // refuses new run calls and cancels the ones in flight. running tracks
 // each run call until it returns, and cancelled counts the calls that
 // shutdown cut short.
-func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *atomic.Int64, policyFile string, maxOutput int, logger *slog.Logger) *mcp.Server {
+func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *atomic.Int64, policyFile string, maxOutput, maxJobs int, logger *slog.Logger) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "hostexec", Version: version}, nil)
+	jobs := newJobTable(maxJobs)
+	destructive := true
 
 	mcp.AddTool(server, &mcp.Tool{Name: "run", Description: runDescription},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in runInput) (*mcp.CallToolResult, Result, error) {
@@ -83,6 +170,114 @@ func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *ato
 			}
 			log.Info("run", "decision", "allowed", "exit_code", res.ExitCode, "timed_out", res.TimedOut, "duration_ms", res.DurationMS)
 			return nil, res, nil
+		})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "start", Description: startDescription},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in runInput) (*mcp.CallToolResult, jobInfo, error) {
+			if shutdown.Err() != nil {
+				return nil, jobInfo{}, errors.New("hostexec is shutting down")
+			}
+			log := logger.With("program", in.Program, "args", in.Args, "dir", in.Dir)
+			p, err := Load(policyFile)
+			if err != nil {
+				log.Error("start", "decision", "error", "error", err)
+				return nil, jobInfo{}, err
+			}
+			req := Request{Program: in.Program, Args: in.Args, Dir: in.Dir}
+			cmd, err := p.Authorize(req)
+			if err != nil {
+				log.Warn("start", "decision", "denied", "reason", err)
+				return nil, jobInfo{}, err
+			}
+			j := &job{id: newJobID(), req: req, path: cmd.Path(), rule: cmd.Rule(), started: time.Now(), done: make(chan struct{})}
+			log = log.With("job", j.id, "path", cmd.Path(), "rule", cmd.Rule())
+			// Register before starting, so the limit holds and nothing runs
+			// that poll can't find.
+			if err := jobs.add(j); err != nil {
+				log.Warn("start", "decision", "refused", "reason", err)
+				return nil, jobInfo{}, err
+			}
+			// The job outlives this call, so it doesn't run under ctx.
+			proc, err := startProcess(context.Background(), cmd, time.Duration(in.TimeoutSeconds)*time.Second, &tailBuffer{max: jobBufferBytes})
+			if err != nil {
+				jobs.remove(j.id)
+				log.Error("start", "decision", "error", "error", err)
+				return nil, jobInfo{}, err
+			}
+			jobs.attach(j, proc)
+			running.Add(1)
+			stopCancel := context.AfterFunc(shutdown, j.proc.cancel)
+			go func() {
+				defer running.Done()
+				res := j.proc.wait()
+				if !stopCancel() {
+					cancelled.Add(1)
+				}
+				j.result = res
+				j.finished = time.Now()
+				close(j.done)
+				log.Info("job", "exit_code", res.ExitCode, "timed_out", res.TimedOut, "cancelled", j.cancelled.Load(), "duration_ms", res.DurationMS)
+			}()
+			log.Info("start", "decision", "allowed")
+			return nil, j.info(), nil
+		})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "poll", Description: pollDescription, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in pollInput) (*mcp.CallToolResult, jobStatus, error) {
+			if in.ID == "" {
+				return nil, jobStatus{}, errNoID
+			}
+			j, err := jobs.get(in.ID)
+			if err != nil {
+				return nil, jobStatus{}, err
+			}
+			if wait := min(max(in.WaitSeconds, 0), 60); wait > 0 {
+				timer := time.NewTimer(time.Duration(wait) * time.Second)
+				defer timer.Stop()
+				select {
+				case <-j.done:
+				case <-timer.C:
+				case <-ctx.Done():
+				case <-shutdown.Done():
+				}
+			}
+			return nil, j.status(in.Offset, maxOutput), nil
+		})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "cancel", Description: cancelDescription, Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive, IdempotentHint: true}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in idInput) (*mcp.CallToolResult, jobStatus, error) {
+			if in.ID == "" {
+				return nil, jobStatus{}, errNoID
+			}
+			j, err := jobs.get(in.ID)
+			if err != nil {
+				return nil, jobStatus{}, err
+			}
+			if !j.exited() {
+				j.cancelled.Store(true)
+				j.proc.cancel()
+				logger.Info("cancel", "job", j.id)
+				select {
+				case <-j.done:
+				case <-ctx.Done():
+				}
+			}
+			total, _ := j.proc.out.size()
+			return nil, j.status(max(total-int64(maxOutput), 0), maxOutput), nil
+		})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "jobs", Description: jobsDescription, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+		func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct {
+			Jobs []jobInfo `json:"jobs"`
+		}, error) {
+			var out struct {
+				Jobs []jobInfo `json:"jobs"`
+			}
+			out.Jobs = []jobInfo{}
+			for _, j := range jobs.list() {
+				out.Jobs = append(out.Jobs, j.info())
+			}
+			return nil, out, nil
 		})
 
 	mcp.AddTool(server, &mcp.Tool{Name: "policy", Description: policyDescription, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
