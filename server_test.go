@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -52,6 +57,22 @@ func toolText(res *mcp.CallToolResult) string {
 	return strings.Join(parts, "\n")
 }
 
+func connect(t *testing.T, server *mcp.Server) *mcp.ClientSession {
+	t.Helper()
+	srv := httptest.NewServer(newHTTPHandler(server, testToken))
+	t.Cleanup(srv.Close)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint:   srv.URL,
+		HTTPClient: &http.Client{Transport: sandboxTransport{testToken}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { session.Close() })
+	return session
+}
+
 func TestServerOverHTTP(t *testing.T) {
 	root := t.TempDir()
 	writeScript(t, root+"/bin/hello", `echo "hello $*"`)
@@ -68,17 +89,7 @@ rules:
 `
 	writeFile(t, policyFile, fmt.Sprintf(policy, root+"/bin", root+"/proj"), 0o644)
 
-	srv := httptest.NewServer(newHTTPHandler(newServer(policyFile, 1<<16, slog.New(slog.DiscardHandler)), testToken))
-	t.Cleanup(srv.Close)
-	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
-	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
-		Endpoint:   srv.URL,
-		HTTPClient: &http.Client{Transport: sandboxTransport{testToken}},
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { session.Close() })
+	session := connect(t, newServer(t.Context(), new(sync.WaitGroup), new(atomic.Int64), policyFile, 1<<16, slog.New(slog.DiscardHandler)))
 
 	callRun := func(t *testing.T, args map[string]any) *mcp.CallToolResult {
 		t.Helper()
@@ -171,5 +182,70 @@ func TestHTTPRequiresToken(t *testing.T) {
 				t.Fatalf("got %s with WWW-Authenticate %q", resp.Status, resp.Header.Get("WWW-Authenticate"))
 			}
 		})
+	}
+}
+
+func TestShutdownCancelsRunningCalls(t *testing.T) {
+	root := t.TempDir()
+	writeScript(t, root+"/proj/slow", "touch started; sleep 2; touch finished")
+	policyFile := root + "/policy.yaml"
+	writeFile(t, policyFile, fmt.Sprintf("path: [/usr/bin, /bin]\nrules: [{dirs: [%q], programs: [./slow]}]", root+"/proj"), 0o644)
+	shutdown, stop := context.WithCancel(t.Context())
+	defer stop()
+	var running sync.WaitGroup
+	var cancelled atomic.Int64
+	session := connect(t, newServer(shutdown, &running, &cancelled, policyFile, 1<<16, slog.New(slog.DiscardHandler)))
+	callSlow := func() (*mcp.CallToolResult, error) {
+		return session.CallTool(t.Context(), &mcp.CallToolParams{Name: "run", Arguments: map[string]any{"program": "./slow", "dir": root + "/proj"}})
+	}
+
+	type outcome struct {
+		res *mcp.CallToolResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := callSlow()
+		done <- outcome{res, err}
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(root + "/proj/started"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the program never started")
+		}
+	}
+	started := time.Now()
+	stop()
+
+	select {
+	case o := <-done:
+		if o.err != nil {
+			t.Fatal(o.err)
+		}
+		if res := structured[Result](t, o.res); res.ExitCode != -1 || res.TimedOut {
+			t.Fatalf("got exit %d timed_out %v, want exit -1 without a timeout", res.ExitCode, res.TimedOut)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the call kept running after shutdown")
+	}
+	waited := make(chan struct{})
+	go func() { running.Wait(); close(waited) }()
+	select {
+	case <-waited:
+	case <-time.After(time.Second):
+		t.Fatal("running.Wait did not return after the call did")
+	}
+	if n := cancelled.Load(); n != 1 {
+		t.Errorf("cancelled %d calls, want 1", n)
+	}
+
+	if res, err := callSlow(); err != nil || !res.IsError {
+		t.Fatalf("a run after shutdown got error %v, result %+v, want a tool error", err, res)
+	}
+	time.Sleep(time.Until(started.Add(2500 * time.Millisecond)))
+	if _, err := os.Stat(root + "/proj/finished"); err == nil {
+		t.Fatal("the program outlived the shutdown")
 	}
 }

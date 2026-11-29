@@ -8,7 +8,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -68,9 +72,23 @@ func serve(args []string) int {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	server := newServer(*policyFile, *maxOutput, logger)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	var running sync.WaitGroup
+	var cancelled atomic.Int64
+	defer func() {
+		stop()
+		waited := make(chan struct{})
+		go func() { running.Wait(); close(waited) }()
+		select {
+		case <-waited:
+			logger.Info("stopped", "cancelled", cancelled.Load())
+		case <-time.After(10 * time.Second):
+			logger.Warn("stopped before all calls returned", "cancelled", cancelled.Load())
+		}
+	}()
+	server := newServer(ctx, &running, &cancelled, *policyFile, *maxOutput, logger)
 	if *addr == "" {
-		if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
 			logger.Error("stdio", "error", err)
 			return 1
 		}
@@ -86,9 +104,19 @@ func serve(args []string) int {
 	mux.Handle("/mcp", newHTTPHandler(server, token))
 	logger.Info("listening", "url", "http://"+ln.Addr().String()+"/mcp", "policy", *policyFile)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	if err := srv.Serve(ln); err != nil {
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
 		logger.Error("serve", "error", err)
 		return 1
+	case <-ctx.Done():
+	}
+	// A client's open event stream keeps Shutdown waiting until it times out.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if srv.Shutdown(shutdownCtx) != nil {
+		srv.Close()
 	}
 	return 0
 }

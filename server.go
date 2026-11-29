@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -40,11 +43,20 @@ The program runs without a shell, with an empty stdin and a fixed environment. s
 
 const policyDescription = `Show the host's policy: which programs the run tool may start in which host directories, where bare program names are looked up, and the names of the environment variables commands get. Call this before run.`
 
-func newServer(policyFile string, maxOutput int, logger *slog.Logger) *mcp.Server {
+// newServer serves the run and policy tools. Once shutdown is done it
+// refuses new run calls and cancels the ones in flight. running tracks
+// each run call until it returns, and cancelled counts the calls that
+// shutdown cut short.
+func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *atomic.Int64, policyFile string, maxOutput int, logger *slog.Logger) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "hostexec", Version: version}, nil)
 
 	mcp.AddTool(server, &mcp.Tool{Name: "run", Description: runDescription},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in runInput) (*mcp.CallToolResult, Result, error) {
+			if shutdown.Err() != nil {
+				return nil, Result{}, errors.New("hostexec is shutting down")
+			}
+			running.Add(1)
+			defer running.Done()
 			log := logger.With("program", in.Program, "args", in.Args, "dir", in.Dir)
 			p, err := Load(policyFile)
 			if err != nil {
@@ -57,7 +69,14 @@ func newServer(policyFile string, maxOutput int, logger *slog.Logger) *mcp.Serve
 				return nil, Result{}, err
 			}
 			log = log.With("path", cmd.Path(), "rule", cmd.Rule())
+			// The SDK does not cancel handler contexts when the server stops.
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stopCancel := context.AfterFunc(shutdown, cancel)
 			res, err := Run(ctx, cmd, time.Duration(in.TimeoutSeconds)*time.Second, maxOutput)
+			if !stopCancel() {
+				cancelled.Add(1)
+			}
 			if err != nil {
 				log.Error("run", "decision", "error", "error", err)
 				return nil, Result{}, err
