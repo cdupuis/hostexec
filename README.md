@@ -23,8 +23,6 @@ hostexec lets an agent in a sandbox run builds and tests on your machine, limite
 go install github.com/cdupuis/hostexec@latest
 ```
 
-While the repository is private, set `GOPRIVATE=github.com/cdupuis/*` first, or clone it and run `go build`.
-
 ## Write a policy
 
 The default location is `~/.config/hostexec/policy.yaml`:
@@ -66,7 +64,33 @@ This serves streamable HTTP at `/mcp` and rejects requests without `Authorizatio
 
 ## Connect a Docker sandbox
 
-The sandbox reaches services on the host's loopback address as `host.docker.internal`, if the network policy allows the port. On the host:
+The simplest way is to register hostexec with the sbx MCP gateway. sbx then starts hostexec on the host and talks to it over stdio, so there is no port to open and no token to manage. On the host:
+
+```sh
+sbx mcp add hostexec --command "$(go env GOPATH)/bin/hostexec" --args serve
+sbx mcp load hostexec --sandbox <sandbox-name>
+```
+
+`add` registers the server once. Give it an absolute path, so it doesn't depend on the PATH sbx sees. `load` attaches it to a sandbox: agents already connected get the tools without a restart, and a stopped sandbox gets them when it next starts. To attach it when you create a sandbox, pass `--static-mcp` to `sbx create` or `sbx run`. For a policy file other than the default, use `--args serve,--policy,/path/to/policy.yaml`.
+
+These commands follow `sbx mcp add --help` and `sbx mcp load --help`. They haven't been tried end to end yet; if calls fail, start with `sbx mcp inspect hostexec`.
+
+### Through the gateway over HTTP
+
+If you run `hostexec serve --http` yourself, register its URL instead and keep the token in the sbx secret store:
+
+```sh
+sbx secret set mcp:hostexec:token
+sbx mcp add hostexec --url http://127.0.0.1:7465/mcp \
+  --header 'Authorization: Bearer ${token}' --skip-ssrf-check
+sbx mcp load hostexec --sandbox <sandbox-name>
+```
+
+`secret set` prompts for the token. sbx fills in `${token}` when a sandbox connects. `--skip-ssrf-check` turns off the guard that stops sbx from connecting to private addresses, which a loopback address is.
+
+### Directly from the sandbox
+
+Without the gateway, the sandbox reaches services on the host's loopback address as `host.docker.internal`, if the network policy allows the port. On the host:
 
 ```sh
 sbx policy allow network localhost:7465
@@ -79,9 +103,11 @@ claude mcp add --transport http hostexec http://host.docker.internal:7465/mcp \
   --header "Authorization: Bearer $HOSTEXEC_TOKEN"
 ```
 
-The `dir` the agent passes is a path on the host. In a sandbox that mounts a host directory, that is the host path of the mount.
-
 The MCP SDK rejects requests on a loopback address whose `Host` header isn't localhost, to stop DNS rebinding. Requests from the sandbox arrive with `Host: host.docker.internal`, so hostexec turns that check off and relies on the token, which a rebinding page can't send.
+
+### Paths
+
+The `dir` the agent passes is a path on the host. In a sandbox that mounts a host directory, that is the host path of the mount.
 
 ## Tools
 
