@@ -2,7 +2,20 @@
 
 hostexec lets an agent in a sandbox run builds and tests on your machine, limited to the programs you list in the directories you list. A sandbox can't run `swift test` for a macOS app, because the toolchain and SDKs only exist on the Mac. hostexec is an MCP server you run on the Mac. The agent calls it to run `swift test --filter KitGroupTests` in `~/src/narwhal`, and it refuses any program or directory your policy doesn't name.
 
-Know what the policy does not do. It decides which programs may start and where. It doesn't limit what those programs do once they run. They run as you. If you allow `swift` in a directory the agent can write to, the agent can run any code as you, because `swift test` compiles and runs code from that directory. Only allow what you'd let the agent run in your own terminal.
+> [!CAUTION]
+> From a security point of view, hostexec is a bad idea. An agent that can call it can run any code it likes on your Mac, as you, and no policy changes that. Run it only if you accept that.
+>
+> - It undoes the sandbox. The sandbox keeps the agent's code away from your files, keychain, SSH keys and cloud credentials. hostexec runs code right next to all of them.
+> - Allowing a build tool means allowing any code. `swift test` runs the package's tests, `swift run` runs whatever the package builds, `xcodebuild` runs the project's script phases, and `git` runs hooks and takes `-c` options that start commands.
+> - hostexec checks which program starts and where, never the arguments. `swift build --disable-sandbox` is allowed wherever `swift` is.
+> - The agent writes the code that runs. In a sandbox that mounts your repository, it can edit a test or `Package.swift` and then ask hostexec to build it.
+> - Commands run outside the sandbox's network policy. The proxy that limits where the sandbox can connect never sees them, so they can send your files anywhere.
+> - Whoever steers the agent steers hostexec. A prompt injection in an issue, a web page or a dependency now reaches your Mac.
+> - The token sits in the sandbox, readable by anything the agent runs there, and nobody confirms a call before it runs.
+> - Code that runs once can stay. A command can install a launch agent, or detach with `setsid`, and keep running after hostexec kills its process group.
+> - An agent wrote hostexec in one session, and no person has reviewed its code for security yet.
+>
+> Allow only what you'd let the agent run in your own terminal, and stop the server when you aren't using it.
 
 ## Install
 
