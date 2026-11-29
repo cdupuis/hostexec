@@ -1,0 +1,27 @@
+# Copy to ~/.config/hostexec/policy.yaml and edit.
+#
+# A rule allows its programs in its dirs and every directory below them.
+# Anything allowed to run `swift test` or `git` can run arbitrary code as
+# you, so list only directories you are willing to hand to the agent.
+
+# Where bare program names are looked up. Also the PATH the programs see.
+# Leave it out to use the server's own PATH.
+path: [/opt/homebrew/bin, /usr/local/bin, /usr/bin, /bin]
+
+# Extra variables for every command. The rest of the environment is not
+# inherited: only HOME, USER, LOGNAME, TMPDIR, LANG, LC_ALL and TERM pass
+# through.
+env:
+  DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+
+rules:
+  - name: narwhal
+    dirs: [~/src/narwhal]
+    # Bare names resolve through path, so a repo-local ./swift never
+    # matches. ./ entries resolve against the directory of the request.
+    programs: [swift, xcodebuild, ./scripts/test-fast]
+    timeout: 45m
+
+  - name: git
+    dirs: [~/src]
+    programs: [/usr/bin/git]
