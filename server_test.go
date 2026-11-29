@@ -89,7 +89,7 @@ rules:
 `
 	writeFile(t, policyFile, fmt.Sprintf(policy, root+"/bin", root+"/proj"), 0o644)
 
-	session := connect(t, newServer(t.Context(), new(sync.WaitGroup), new(atomic.Int64), policyFile, 1<<16, slog.New(slog.DiscardHandler)))
+	session := connect(t, newServer(t.Context(), new(sync.WaitGroup), new(atomic.Int64), policyFile, 1<<16, 8, slog.New(slog.DiscardHandler)))
 
 	callRun := func(t *testing.T, args map[string]any) *mcp.CallToolResult {
 		t.Helper()
@@ -100,7 +100,7 @@ rules:
 		return res
 	}
 
-	t.Run("lists run and policy", func(t *testing.T) {
+	t.Run("lists the tools", func(t *testing.T) {
 		res, err := session.ListTools(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
@@ -108,13 +108,13 @@ rules:
 		var names []string
 		for _, tool := range res.Tools {
 			names = append(names, tool.Name)
-			if readOnly := tool.Annotations != nil && tool.Annotations.ReadOnlyHint; readOnly != (tool.Name == "policy") {
+			if readOnly := tool.Annotations != nil && tool.Annotations.ReadOnlyHint; readOnly != slices.Contains([]string{"jobs", "policy", "poll"}, tool.Name) {
 				t.Errorf("tool %s has read-only hint %v", tool.Name, readOnly)
 			}
 		}
 		slices.Sort(names)
-		if !slices.Equal(names, []string{"policy", "run"}) {
-			t.Fatalf("tools %v, want [policy run]", names)
+		if want := []string{"cancel", "jobs", "policy", "poll", "run", "start"}; !slices.Equal(names, want) {
+			t.Fatalf("tools %v, want %v", names, want)
 		}
 	})
 
@@ -211,7 +211,7 @@ func TestShutdownCancelsRunningCalls(t *testing.T) {
 	defer stop()
 	var running sync.WaitGroup
 	var cancelled atomic.Int64
-	session := connect(t, newServer(shutdown, &running, &cancelled, policyFile, 1<<16, slog.New(slog.DiscardHandler)))
+	session := connect(t, newServer(shutdown, &running, &cancelled, policyFile, 1<<16, 8, slog.New(slog.DiscardHandler)))
 	callSlow := func() (*mcp.CallToolResult, error) {
 		return session.CallTool(t.Context(), &mcp.CallToolParams{Name: "run", Arguments: map[string]any{"program": "./slow", "dir": root + "/proj"}})
 	}

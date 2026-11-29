@@ -19,7 +19,7 @@ import (
 )
 
 const usage = `usage:
-  hostexec serve [--policy FILE] [--http ADDR] [--max-output BYTES]
+  hostexec serve [--policy FILE] [--http ADDR] [--max-output BYTES] [--max-jobs N]
   hostexec check [--policy FILE] --dir DIR -- PROGRAM [ARGS...]
   hostexec version
 
@@ -53,11 +53,12 @@ func serve(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	policyFile := fs.String("policy", defaultPolicyFile(), "policy `file`")
 	addr := fs.String("http", "", "serve streamable HTTP on `addr` at /mcp instead of stdio")
-	maxOutput := fs.Int("max-output", 65536, "keep at most this many trailing `bytes` of output")
+	maxOutput := fs.Int("max-output", 65536, "keep at most this many trailing `bytes` of output; also the most one poll returns")
+	maxJobs := fs.Int("max-jobs", 8, "run at most this many jobs from the start tool at once")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() > 0 || *maxOutput <= 0 {
+	if fs.NArg() > 0 || *maxOutput <= 0 || *maxJobs <= 0 {
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
@@ -86,7 +87,7 @@ func serve(args []string) int {
 			logger.Warn("stopped before all calls returned", "cancelled", cancelled.Load())
 		}
 	}()
-	server := newServer(ctx, &running, &cancelled, *policyFile, *maxOutput, logger)
+	server := newServer(ctx, &running, &cancelled, *policyFile, *maxOutput, *maxJobs, logger)
 	if *addr == "" {
 		if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
 			logger.Error("stdio", "error", err)
