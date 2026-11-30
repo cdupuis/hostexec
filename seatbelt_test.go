@@ -212,7 +212,7 @@ func TestCheckShowsTheSandboxAndTriesTheProfile(t *testing.T) {
 	dir := t.TempDir()
 	writeScript(t, dir+"/run.sh", "true")
 	policyFile := dir + "/policy.yaml"
-	writeFile(t, policyFile, fmt.Sprintf("path: [/usr/bin, /bin]\nrules: [{name: n, dirs: [%q], programs: [./run.sh], concurrency: 1, sandbox: {}}]", dir), 0o644)
+	writeFile(t, policyFile, fmt.Sprintf("path: [/usr/bin, /bin]\nqueues: {q: 1}\nrules: [{name: n, dirs: [%q], programs: [{program: ./run.sh, queue: q}], sandbox: {}}]", dir), 0o644)
 	if code := check([]string{"--policy", policyFile, "--dir", dir, "--", "./run.sh"}); code != 0 {
 		t.Fatalf("check exited %d", code)
 	}

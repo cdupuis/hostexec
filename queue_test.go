@@ -78,8 +78,8 @@ func TestLinesAreSeparatePerKey(t *testing.T) {
 	}
 }
 
-// queueServer serves two rules over the same script: one with
-// concurrency 1 in queue "swift", and a second rule in the same queue.
+// queueServer serves two rules over the same script, both in queue
+// "swift" with a limit of 1.
 func queueServer(t *testing.T) (*jobServer, string) {
 	t.Helper()
 	root := t.TempDir()
@@ -91,9 +91,10 @@ func queueServer(t *testing.T) (*jobServer, string) {
 	writeScript(t, other+"/job.sh", script)
 	policyFile := root + "/policy.yaml"
 	writeFile(t, policyFile, fmt.Sprintf(`path: [/usr/bin, /bin]
+queues: {swift: 1}
 rules:
-  - {name: a, dirs: [%q], programs: [./job.sh], concurrency: 1, queue: swift}
-  - {name: b, dirs: [%q], programs: [./job.sh], concurrency: 1, queue: swift}
+  - {name: a, dirs: [%q], programs: [{program: ./job.sh, queue: swift}]}
+  - {name: b, dirs: [%q], programs: [{program: ./job.sh, queue: swift}]}
 `, dir, other), 0o644)
 	shutdown, stop := context.WithCancel(t.Context())
 	t.Cleanup(stop)

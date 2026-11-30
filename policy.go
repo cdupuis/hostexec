@@ -18,25 +18,49 @@ const defaultTimeout = 10 * time.Minute
 
 // Policy says which programs may run in which directories.
 type Policy struct {
-	Path  []string          `yaml:"path"`
-	Env   map[string]string `yaml:"env"`
-	Rules []Rule            `yaml:"rules"`
+	Path []string          `yaml:"path"`
+	Env  map[string]string `yaml:"env"`
+	// Queues limits how many commands run at once, per queue. A program
+	// entry joins a queue by name; commands past the limit wait in line.
+	Queues map[string]int `yaml:"queues"`
+	Rules  []Rule         `yaml:"rules"`
 }
 
 // Rule allows its programs in its dirs and every directory below them.
 type Rule struct {
-	Name     string        `yaml:"name"`
-	Dirs     []string      `yaml:"dirs"`
-	Programs []string      `yaml:"programs"`
-	Timeout  time.Duration `yaml:"timeout"`
-	// Concurrency is how many commands of this rule run at once; the rest
-	// wait in line. 0 means no limit. Rules with the same Queue share one
-	// line and must agree on the limit.
-	Concurrency int    `yaml:"concurrency"`
-	Queue       string `yaml:"queue"`
+	Name     string    `yaml:"name"`
+	Dirs     []string  `yaml:"dirs"`
+	Programs []Program `yaml:"programs"`
+	// Timeout is the default for the rule's programs.
+	Timeout time.Duration `yaml:"timeout"`
 	// Sandbox, when set, runs the rule's commands under a macOS Seatbelt
 	// profile that hostexec generates.
 	Sandbox *Sandbox `yaml:"sandbox"`
+}
+
+// Program is an entry in a rule's programs: a name alone, or a mapping
+// that also sets the program's timeout and queue.
+type Program struct {
+	Program string        `yaml:"program"`
+	Timeout time.Duration `yaml:"timeout"`
+	Queue   string        `yaml:"queue"`
+}
+
+func (p *Program) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		return n.Decode(&p.Program)
+	}
+	// Decode here doesn't inherit the decoder's KnownFields, so check the
+	// keys by hand.
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i < len(n.Content); i += 2 {
+			if k := n.Content[i].Value; !slices.Contains([]string{"program", "timeout", "queue"}, k) {
+				return fmt.Errorf("line %d: field %s not found in a program entry", n.Content[i].Line, k)
+			}
+		}
+	}
+	type plain Program
+	return n.Decode((*plain)(p))
 }
 
 // Sandbox is the part of a Seatbelt profile a policy can change.
@@ -107,15 +131,17 @@ func (p *Policy) normalize() error {
 			return fmt.Errorf("%s: %w", label, err)
 		}
 	}
-	limits := map[string]int{}
-	for _, r := range p.Rules {
-		if r.Queue == "" {
-			continue
+	for name, n := range p.Queues {
+		if name == "" || n < 1 {
+			return fmt.Errorf("queues: %q must allow at least 1 command, got %d", name, n)
 		}
-		if n, ok := limits[r.Queue]; ok && n != r.Concurrency {
-			return fmt.Errorf("queue %q: rules sharing it must have the same concurrency, got %d and %d", r.Queue, n, r.Concurrency)
+	}
+	for i, r := range p.Rules {
+		for j, prog := range r.Programs {
+			if _, ok := p.Queues[prog.Queue]; prog.Queue != "" && !ok {
+				return fmt.Errorf("rules[%d] (%s): programs[%d]: queue %q is not in queues", i, r.Name, j, prog.Queue)
+			}
 		}
-		limits[r.Queue] = r.Concurrency
 	}
 	return nil
 }
@@ -133,23 +159,24 @@ func (r *Rule) normalize() error {
 			return fmt.Errorf("dirs[%d]: %w", i, err)
 		}
 	}
-	for i, prog := range r.Programs {
-		var err error
-		if r.Programs[i], err = programEntry(prog); err != nil {
-			return fmt.Errorf("programs[%d]: %w", i, err)
-		}
-	}
 	if r.Timeout < 0 {
 		return fmt.Errorf("timeout: must be positive, got %s", r.Timeout)
 	}
 	if r.Timeout == 0 {
 		r.Timeout = defaultTimeout
 	}
-	if r.Concurrency < 0 {
-		return fmt.Errorf("concurrency: must be 0 (no limit) or more, got %d", r.Concurrency)
-	}
-	if r.Queue != "" && r.Concurrency == 0 {
-		return errors.New("queue: needs a concurrency limit to share")
+	for i := range r.Programs {
+		prog := &r.Programs[i]
+		var err error
+		if prog.Program, err = programEntry(prog.Program); err != nil {
+			return fmt.Errorf("programs[%d]: %w", i, err)
+		}
+		if prog.Timeout < 0 {
+			return fmt.Errorf("programs[%d]: timeout: must be positive, got %s", i, prog.Timeout)
+		}
+		if prog.Timeout == 0 {
+			prog.Timeout = r.Timeout
+		}
 	}
 	if r.Sandbox != nil {
 		if err := r.Sandbox.normalize(); err != nil {
@@ -186,14 +213,6 @@ func (s *Sandbox) normalize() error {
 		}
 	}
 	return nil
-}
-
-// queueKey names the line a rule's commands wait in.
-func (r Rule) queueKey() string {
-	if r.Queue != "" {
-		return "queue " + r.Queue
-	}
-	return "rule " + r.Name
 }
 
 func programEntry(s string) (string, error) {
@@ -241,8 +260,8 @@ type Command struct {
 	env     []string
 	timeout time.Duration
 	rule    string
-	// queue and limit say which line the command waits in; limit 0 means
-	// it doesn't wait.
+	// queue and limit say which line the command waits in; with no queue,
+	// limit is 0 and it doesn't wait.
 	queue string
 	limit int
 	// sandbox is set when the rule asks for Seatbelt.
@@ -294,16 +313,16 @@ func (p *Policy) Authorize(req Request) (Command, error) {
 			continue
 		}
 		covered = true
-		if r.allows(prog, dir, p.Path) {
+		if entry, ok := r.allows(prog, dir, p.Path); ok {
 			c := Command{
 				path:    prog,
 				args:    req.Args,
 				dir:     dir,
 				env:     p.childEnv(),
-				timeout: r.Timeout,
+				timeout: entry.Timeout,
 				rule:    r.Name,
-				queue:   r.queueKey(),
-				limit:   r.Concurrency,
+				queue:   entry.Queue,
+				limit:   p.Queues[entry.Queue],
 			}
 			if r.Sandbox != nil {
 				if !seatbeltSupported {
@@ -340,13 +359,15 @@ func within(dir, root string) bool {
 	return dir == root || strings.HasPrefix(dir, strings.TrimSuffix(root, "/")+"/")
 }
 
-func (r Rule) allows(prog, dir string, path []string) bool {
+// allows returns the first of the rule's program entries that resolves to
+// prog.
+func (r Rule) allows(prog, dir string, path []string) (Program, bool) {
 	for _, entry := range r.Programs {
-		if real, err := resolveProgram(entry, dir, path); err == nil && real == prog {
-			return true
+		if real, err := resolveProgram(entry.Program, dir, path); err == nil && real == prog {
+			return entry, true
 		}
 	}
-	return false
+	return Program{}, false
 }
 
 // resolveProgram returns the real executable file a program name refers to.

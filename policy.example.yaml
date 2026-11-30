@@ -8,6 +8,11 @@
 # Leave it out to use the server's own PATH.
 path: [/opt/homebrew/bin, /usr/local/bin, /usr/bin, /bin]
 
+# How many commands of each queue run at once. Program entries below join
+# a queue; the commands past the limit wait in line, in order.
+queues:
+  swift: 1
+
 # Extra variables for every command. The rest of the environment is not
 # inherited: only HOME, USER, LOGNAME, TMPDIR, LANG, LC_ALL and TERM pass
 # through.
@@ -17,12 +22,17 @@ env:
 rules:
   - name: narwhal
     dirs: [~/src/narwhal]
+    # The default timeout for the programs below.
+    timeout: 45m
     # Bare names resolve through path, so a repo-local ./swift never
     # matches. ./ entries resolve against the directory of the request.
-    programs: [swift, xcodebuild, ./scripts/test-fast]
-    timeout: 45m
-    # One build or test run at a time; the others wait in line.
-    concurrency: 1
+    # Everything that compiles Swift shares one queue: test-fast runs
+    # swift test itself, so a limit on swift alone wouldn't cover it.
+    programs:
+      - {program: swift, queue: swift}
+      - {program: xcodebuild, queue: swift}
+      - {program: ./scripts/test-fast, queue: swift, timeout: 1h}
+      - {program: /usr/bin/git, timeout: 2m}
     # Optional, macOS only: run under a Seatbelt profile. No network,
     # writes limited to the build output, credential stores unreadable.
     # sandbox:

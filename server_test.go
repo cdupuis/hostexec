@@ -138,7 +138,7 @@ rules:
 			t.Fatal(err)
 		}
 		view := structured[policyView](t, res)
-		if len(view.Rules) != 1 || view.Rules[0].Name != "proj" || !slices.Equal(view.Rules[0].Programs, []string{"hello"}) {
+		if len(view.Rules) != 1 || view.Rules[0].Name != "proj" || !slices.Equal(view.Rules[0].Programs, []programView{{Program: "hello", Timeout: "10m0s"}}) {
 			t.Fatalf("rules %+v", view.Rules)
 		}
 		if !slices.Equal(view.Env, []string{"SECRET_VALUE"}) {

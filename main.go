@@ -155,6 +155,7 @@ func check(args []string) int {
 	if cmd.limit > 0 {
 		fmt.Printf("queue: %s, %d at a time\n", cmd.queue, cmd.limit)
 	}
+	fmt.Printf("timeout: %s\n", cmd.timeout)
 	if cmd.sandbox == nil {
 		return 0
 	}

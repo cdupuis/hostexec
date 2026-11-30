@@ -21,32 +21,39 @@ type runInput struct {
 	Program        string   `json:"program" jsonschema:"a bare name looked up in the policy's search path, an absolute path on the host, or a path relative to dir such as ./scripts/test"`
 	Args           []string `json:"args,omitempty" jsonschema:"arguments passed to the program as they are, without a shell"`
 	Dir            string   `json:"dir" jsonschema:"absolute path of the working directory on the host machine, not in this sandbox"`
-	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"shortens the rule's timeout when positive"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"shortens the program's timeout in the policy when positive"`
 }
 
 type policyView struct {
-	Path  []string   `json:"path" jsonschema:"where bare program names are looked up; also the PATH programs see"`
-	Env   []string   `json:"env" jsonschema:"names of extra environment variables set for every command"`
-	Rules []ruleView `json:"rules"`
+	Path   []string       `json:"path" jsonschema:"where bare program names are looked up; also the PATH programs see"`
+	Env    []string       `json:"env" jsonschema:"names of extra environment variables set for every command"`
+	Queues map[string]int `json:"queues" jsonschema:"how many commands of each queue run at once; the rest wait in line"`
+	Rules  []ruleView     `json:"rules"`
+}
+
+type programView struct {
+	Program string `json:"program" jsonschema:"bare names resolve through path, ./ entries against the dir of the run call"`
+	Timeout string `json:"timeout"`
+	Queue   string `json:"queue,omitempty" jsonschema:"the queue the program waits in, if any"`
 }
 
 type ruleView struct {
-	Name     string   `json:"name"`
-	Dirs     []string `json:"dirs" jsonschema:"host directories this rule covers, with everything below them"`
-	Programs []string `json:"programs" jsonschema:"bare names resolve through path, ./ entries against the dir of the run call"`
-	Timeout  string   `json:"timeout"`
+	Name     string        `json:"name"`
+	Dirs     []string      `json:"dirs" jsonschema:"host directories this rule covers, with everything below them"`
+	Programs []programView `json:"programs"`
+	Sandbox  bool          `json:"sandbox" jsonschema:"true when the rule's commands run under a macOS Seatbelt profile"`
 }
 
 const runDescription = `Run a program on the host machine, not in this sandbox, and return its exit code and output.
 dir is an absolute path on the host. The host's policy decides which programs may run in which directories: call the policy tool first to see them.
 The program runs without a shell, with an empty stdin and a fixed environment. stdout and stderr are combined, and only the end is kept when the output is long.
 For builds and test runs that take more than a few minutes, use start and poll instead.
-When the rule limits how many of its commands run at once, the call waits for its turn first.`
+When the program is in a queue that is full, the call waits for its turn first.`
 
 const startDescription = `Start a program on the host machine, not in this sandbox, without waiting for it, and return a job id.
 Use it for builds and test runs that take minutes: follow the console output and get the exit code with poll, stop the job with cancel.
 Takes the same arguments as run, and the host's policy decides the same way.
-When the rule limits how many of its commands run at once, the job waits in line with state queued until its turn.`
+When the program is in a queue that is full, the job waits in line with state queued until its turn.`
 
 const pollDescription = `Get a job's state and console output. Pass offset 0 the first time, then next_offset from the previous poll to get only new output.
 wait_seconds waits up to that long for the job to finish before answering. When more is true, output past next_offset is waiting: poll again right away.
@@ -180,7 +187,7 @@ func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *ato
 					cancelled.Add(1)
 				}
 				log.Info("run", "decision", "allowed", "cancelled_in_line", true)
-				return nil, Result{}, errors.New("cancelled while waiting for an earlier command of the same rule to finish")
+				return nil, Result{}, errors.New("cancelled while waiting in line for an earlier command of the same queue")
 			}
 			defer turn.leave()
 			res, err := Run(ctx, cmd, time.Duration(in.TimeoutSeconds)*time.Second, maxOutput)
@@ -329,10 +336,15 @@ func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *ato
 			if err != nil {
 				return nil, policyView{}, err
 			}
-			view := policyView{Path: p.Path, Env: slices.AppendSeq([]string{}, maps.Keys(p.Env)), Rules: []ruleView{}}
+			view := policyView{Path: p.Path, Env: slices.AppendSeq([]string{}, maps.Keys(p.Env)), Queues: map[string]int{}, Rules: []ruleView{}}
 			slices.Sort(view.Env)
+			maps.Copy(view.Queues, p.Queues)
 			for _, r := range p.Rules {
-				view.Rules = append(view.Rules, ruleView{Name: r.Name, Dirs: r.Dirs, Programs: r.Programs, Timeout: r.Timeout.String()})
+				rv := ruleView{Name: r.Name, Dirs: r.Dirs, Programs: []programView{}, Sandbox: r.Sandbox != nil}
+				for _, prog := range r.Programs {
+					rv.Programs = append(rv.Programs, programView{Program: prog.Program, Timeout: prog.Timeout.String(), Queue: prog.Queue})
+				}
+				view.Rules = append(view.Rules, rv)
 			}
 			return nil, view, nil
 		})

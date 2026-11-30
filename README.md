@@ -44,7 +44,8 @@ rules:
 - A program entry is a bare name, looked up in `path`, an absolute path, or `./relative`, resolved against the directory the command runs in. hostexec resolves the entry and the requested program to real files and compares those. A script named `swift` in the repository therefore doesn't count as `/usr/bin/swift`.
 - A `./` entry is only as safe as the directories its rule covers. The agent can run any file it manages to put at that relative path in any of them.
 - Commands don't inherit the server's environment. They get `PATH` from `path`, then `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG`, `LC_ALL` and `TERM` from the server, then the policy's `env`.
-- A rule's `timeout` caps each command, 10 minutes by default. Each command runs in its own process group. hostexec kills that group when the command times out or finishes, and when hostexec itself gets SIGINT or SIGTERM. A program that leaves its process group on purpose, with `setsid` or by daemonizing, escapes that kill.
+- A program entry can be a name alone or a mapping that also sets its `timeout` and `queue`: `{program: swift, timeout: 45m, queue: swift}`. A program without a `timeout` gets its rule's, and a rule without one gets 10 minutes.
+- A command's timeout caps how long it runs. Each command runs in its own process group. hostexec kills that group when the command times out or finishes, and when hostexec itself gets SIGINT or SIGTERM. A program that leaves its process group on purpose, with `setsid` or by daemonizing, escapes that kill.
 - hostexec rereads the file on every call, so edits apply without a restart. While the file is broken, every call fails.
 
 To test a policy without running anything:
@@ -55,24 +56,30 @@ hostexec check --dir ~/src/narwhal -- swift test
 
 ### One build at a time
 
-A rule's `concurrency` caps how many of its commands run at once. The rest wait in line, in the order they arrived, and the timeout only starts once a command leaves the line. To share one line between rules, for example two checkouts that both run `swift`, give them the same `queue` and the same `concurrency`:
+`queues` names queues and how many commands of each run at once. A program entry joins one with `queue`. Commands past the limit wait in line, in the order they arrived, and a command's timeout only starts once it leaves the line. Programs without a queue never wait.
 
 ```yaml
+queues:
+  swift: 1
+
 rules:
   - name: narwhal
     dirs: [~/src/narwhal]
-    programs: [swift, xcodebuild, ./scripts/test-fast]
     timeout: 45m
-    concurrency: 1
-    queue: swift
+    programs:
+      - {program: swift, queue: swift}
+      - {program: xcodebuild, queue: swift}
+      - {program: ./scripts/test-fast, queue: swift, timeout: 1h}
+      - {program: /usr/bin/git, timeout: 2m}
   - name: narwhal-review
     dirs: [~/src/narwhal-review]
-    programs: [swift, ./scripts/test-fast]
-    concurrency: 1
-    queue: swift
+    programs:
+      - {program: swift, queue: swift}
 ```
 
-A `run` call waits for its turn before it starts, which counts against the client's own timeout. A job from `start` returns at once with `state` `queued`, and `poll` shows `queued_behind`, the number of commands ahead of it. `cancel` takes a queued job out of the line. Without `concurrency`, commands never wait.
+Put everything that compiles in the same queue. hostexec only sees the program it starts, so `./scripts/test-fast` counts as its own program even though it runs `swift test`. A queue can span rules, so the two checkouts above never build at the same time.
+
+A `run` call waits for its turn before it starts, which counts against the client's own timeout. A job from `start` returns at once with `state` `queued`, and `poll` shows `queued_behind`, the number of commands ahead of it. `cancel` takes a queued job out of the line.
 
 ### Sandbox commands with Seatbelt (optional)
 
@@ -163,11 +170,11 @@ The `dir` the agent passes is a path on the host. In a sandbox that mounts a hos
 
 `policy` returns the search path, the names of the `env` variables (not their values), and the rules. An agent should call it first.
 
-`run` takes `program`, `args`, `dir` and an optional `timeout_seconds`, which can shorten the rule's timeout but not extend it. It waits for the program and returns `exit_code`, `output` (the last 64 KiB of stdout and stderr together; change it with `--max-output`), `output_bytes`, `truncated`, `timed_out`, `duration_ms` and the `rule` that allowed the call. A refused call comes back as a tool error that says why.
+`run` takes `program`, `args`, `dir` and an optional `timeout_seconds`, which can shorten the program's timeout but not extend it. It waits for the program and returns `exit_code`, `output` (the last 64 KiB of stdout and stderr together; change it with `--max-output`), `output_bytes`, `truncated`, `timed_out`, `duration_ms` and the `rule` that allowed the call. A refused call comes back as a tool error that says why.
 
 For a long build or test run, an MCP client may give up before the call returns. Start it as a job instead:
 
-- `start` takes the same arguments as `run`, and the policy decides it the same way. It returns at once with the job's `id`, and `state` `queued` when it waits for another command of its rule.
+- `start` takes the same arguments as `run`, and the policy decides it the same way. It returns at once with the job's `id`, and `state` `queued` when it waits in its program's queue.
 - `poll` takes the `id` and an `offset` into the output: 0 the first time, then the `next_offset` of the previous poll, so each poll returns only new output, up to `--max-output` bytes. With `wait_seconds` (up to 60) it waits for the job to finish before answering. `more` is true when output past `next_offset` is already waiting. Once `state` is `exited`, `exit_code`, `timed_out` and `duration_ms` are set, and `error` says why when the program never ran.
 - `cancel` stops a job and everything it started, and returns its final state.
 - `jobs` lists the jobs hostexec remembers.
