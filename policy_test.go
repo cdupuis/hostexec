@@ -166,6 +166,15 @@ func TestLoadRejectsInvalidPolicies(t *testing.T) {
 		{"timeout without a unit", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    timeout: 45\n", "45"},
 		{"relative path entry", "path: [bin]\nrules: []\n", "path[0]"},
 		{"empty file", "", "empty"},
+		{"queue limit below 1", "queues: {swift: 0}\nrules: []\n", `queues: "swift"`},
+		{"unknown queue", "rules:\n  - name: app\n    dirs: [/src]\n    programs: [{program: swift, queue: swift}]\n", `rules[0] (app): programs[0]: queue "swift"`},
+		{"negative program timeout", "rules:\n  - dirs: [/src]\n    programs: [{program: swift, timeout: -1s}]\n", "programs[0]: timeout"},
+		{"unknown program key", "rules:\n  - dirs: [/src]\n    programs: [{program: swift, concurrency: 1}]\n", "concurrency"},
+		{"rule concurrency is gone", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    concurrency: 1\n", "concurrency"},
+		{"unknown network mode", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    sandbox: {network: lan}\n", "sandbox: network"},
+		{"write outside the dir", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    sandbox: {write: [./../x]}\n", "sandbox: write[0]"},
+		{"relative deny_read", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    sandbox: {deny_read: [secrets]}\n", "sandbox: deny_read[0]"},
+		{"unknown sandbox key", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    sandbox: {preset: x}\n", "preset"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -179,6 +188,42 @@ func TestLoadRejectsInvalidPolicies(t *testing.T) {
 				t.Fatalf("error %q does not mention %q", err, tt.mentions)
 			}
 		})
+	}
+}
+
+func TestProgramEntriesSetTimeoutAndQueue(t *testing.T) {
+	root := t.TempDir()
+	writeScript(t, root+"/bin/swift", "true")
+	writeScript(t, root+"/bin/git", "true")
+	writeScript(t, root+"/proj/scripts/test-fast", "true")
+	p := loadPolicy(t, fmt.Sprintf(`
+path: [%q]
+queues: {swift: 1}
+rules:
+  - dirs: [%q]
+    timeout: 45m
+    programs:
+      - {program: swift, queue: swift}
+      - {program: ./scripts/test-fast, queue: swift, timeout: 1h}
+      - {program: git, timeout: 1m}
+`, root+"/bin", root+"/proj"))
+	for _, c := range []struct {
+		program string
+		timeout time.Duration
+		queue   string
+		limit   int
+	}{
+		{"swift", 45 * time.Minute, "swift", 1},
+		{"./scripts/test-fast", time.Hour, "swift", 1},
+		{"git", time.Minute, "", 0},
+	} {
+		cmd, err := p.Authorize(Request{Program: c.program, Dir: root + "/proj"})
+		if err != nil {
+			t.Fatalf("%s: %v", c.program, err)
+		}
+		if cmd.timeout != c.timeout || cmd.queue != c.queue || cmd.limit != c.limit {
+			t.Errorf("%s: timeout %s queue %q limit %d, want %s %q %d", c.program, cmd.timeout, cmd.queue, cmd.limit, c.timeout, c.queue, c.limit)
+		}
 	}
 }
 

@@ -21,30 +21,39 @@ type runInput struct {
 	Program        string   `json:"program" jsonschema:"a bare name looked up in the policy's search path, an absolute path on the host, or a path relative to dir such as ./scripts/test"`
 	Args           []string `json:"args,omitempty" jsonschema:"arguments passed to the program as they are, without a shell"`
 	Dir            string   `json:"dir" jsonschema:"absolute path of the working directory on the host machine, not in this sandbox"`
-	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"shortens the rule's timeout when positive"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"shortens the program's timeout in the policy when positive"`
 }
 
 type policyView struct {
-	Path  []string   `json:"path" jsonschema:"where bare program names are looked up; also the PATH programs see"`
-	Env   []string   `json:"env" jsonschema:"names of extra environment variables set for every command"`
-	Rules []ruleView `json:"rules"`
+	Path   []string       `json:"path" jsonschema:"where bare program names are looked up; also the PATH programs see"`
+	Env    []string       `json:"env" jsonschema:"names of extra environment variables set for every command"`
+	Queues map[string]int `json:"queues" jsonschema:"how many commands of each queue run at once; the rest wait in line"`
+	Rules  []ruleView     `json:"rules"`
+}
+
+type programView struct {
+	Program string `json:"program" jsonschema:"bare names resolve through path, ./ entries against the dir of the run call"`
+	Timeout string `json:"timeout"`
+	Queue   string `json:"queue,omitempty" jsonschema:"the queue the program waits in, if any"`
 }
 
 type ruleView struct {
-	Name     string   `json:"name"`
-	Dirs     []string `json:"dirs" jsonschema:"host directories this rule covers, with everything below them"`
-	Programs []string `json:"programs" jsonschema:"bare names resolve through path, ./ entries against the dir of the run call"`
-	Timeout  string   `json:"timeout"`
+	Name     string        `json:"name"`
+	Dirs     []string      `json:"dirs" jsonschema:"host directories this rule covers, with everything below them"`
+	Programs []programView `json:"programs"`
+	Sandbox  bool          `json:"sandbox" jsonschema:"true when the rule's commands run under a macOS Seatbelt profile"`
 }
 
 const runDescription = `Run a program on the host machine, not in this sandbox, and return its exit code and output.
 dir is an absolute path on the host. The host's policy decides which programs may run in which directories: call the policy tool first to see them.
 The program runs without a shell, with an empty stdin and a fixed environment. stdout and stderr are combined, and only the end is kept when the output is long.
-For builds and test runs that take more than a few minutes, use start and poll instead.`
+For builds and test runs that take more than a few minutes, use start and poll instead.
+When the program is in a queue that is full, the call waits for its turn first.`
 
 const startDescription = `Start a program on the host machine, not in this sandbox, without waiting for it, and return a job id.
 Use it for builds and test runs that take minutes: follow the console output and get the exit code with poll, stop the job with cancel.
-Takes the same arguments as run, and the host's policy decides the same way.`
+Takes the same arguments as run, and the host's policy decides the same way.
+When the program is in a queue that is full, the job waits in line with state queued until its turn.`
 
 const pollDescription = `Get a job's state and console output. Pass offset 0 the first time, then next_offset from the previous poll to get only new output.
 wait_seconds waits up to that long for the job to finish before answering. When more is true, output past next_offset is waiting: poll again right away.
@@ -73,14 +82,17 @@ type jobInfo struct {
 	Dir       string   `json:"dir"`
 	Path      string   `json:"path" jsonschema:"the program file that runs"`
 	Rule      string   `json:"rule" jsonschema:"name of the policy rule that allowed the job"`
-	StartedAt string   `json:"started_at"`
-	State     string   `json:"state" jsonschema:"running or exited"`
+	Sandboxed bool     `json:"sandboxed" jsonschema:"true when the job runs under the rule's macOS Seatbelt profile"`
+	StartedAt string   `json:"started_at" jsonschema:"when start was called"`
+	State     string   `json:"state" jsonschema:"queued, running or exited"`
+	Ahead     int      `json:"queued_behind,omitempty" jsonschema:"while queued: how many commands wait in line before this one"`
 	ExitCode  *int     `json:"exit_code,omitempty" jsonschema:"set once exited; -1 when the program was killed by a signal"`
 }
 
 type jobStatus struct {
 	ID           string `json:"id"`
-	State        string `json:"state" jsonschema:"running or exited"`
+	State        string `json:"state" jsonschema:"queued, running or exited"`
+	Ahead        int    `json:"queued_behind,omitempty" jsonschema:"while queued: how many commands wait in line before this one"`
 	Output       string `json:"output" jsonschema:"stdout and stderr interleaved, from offset to next_offset"`
 	Offset       int64  `json:"offset" jsonschema:"byte offset of the first byte of output"`
 	NextOffset   int64  `json:"next_offset" jsonschema:"offset for the next poll"`
@@ -90,40 +102,48 @@ type jobStatus struct {
 	ExitCode     *int   `json:"exit_code,omitempty" jsonschema:"set once exited; -1 when the program was killed by a signal"`
 	TimedOut     bool   `json:"timed_out,omitempty" jsonschema:"true when the job was killed for running too long"`
 	Cancelled    bool   `json:"cancelled,omitempty" jsonschema:"true when cancel stopped the job"`
-	DurationMS   int64  `json:"duration_ms" jsonschema:"run time so far, or in total once exited"`
+	Error        string `json:"error,omitempty" jsonschema:"why the job ended without running its program"`
+	DurationMS   int64  `json:"duration_ms" jsonschema:"run time so far, or in total once exited; 0 while queued"`
 	Rule         string `json:"rule"`
+	Sandboxed    bool   `json:"sandboxed"`
 }
 
 func (j *job) info() jobInfo {
 	info := jobInfo{
-		ID: j.id, Program: j.req.Program, Args: j.req.Args, Dir: j.req.Dir,
-		Path: j.path, Rule: j.rule, StartedAt: j.started.UTC().Format(time.RFC3339), State: "running",
+		ID: j.id, Program: j.req.Program, Args: j.req.Args, Dir: j.req.Dir, Path: j.path, Rule: j.rule,
+		Sandboxed: j.sandboxed, StartedAt: j.submitted.UTC().Format(time.RFC3339), State: j.state(),
 	}
 	if info.Args == nil {
 		info.Args = []string{}
 	}
-	if j.exited() {
-		info.State = "exited"
+	switch info.State {
+	case "exited":
 		info.ExitCode = &j.result.ExitCode
+	case "queued":
+		info.Ahead = j.ticket.ahead()
 	}
 	return info
 }
 
 func (j *job) status(offset int64, limit int) jobStatus {
-	exited := j.exited()
-	data, start, next, skipped := j.proc.out.readFrom(offset, limit, exited)
-	total, _ := j.proc.out.size()
+	state := j.state()
+	data, start, next, skipped := j.out.readFrom(offset, limit, state == "exited")
+	total, _ := j.out.size()
 	st := jobStatus{
-		ID: j.id, State: "running", Output: data, Offset: start, NextOffset: next,
-		More: next < total, SkippedBytes: skipped, OutputBytes: total,
-		DurationMS: time.Since(j.started).Milliseconds(), Rule: j.rule,
+		ID: j.id, State: state, Output: data, Offset: start, NextOffset: next,
+		More: next < total, SkippedBytes: skipped, OutputBytes: total, Rule: j.rule, Sandboxed: j.sandboxed,
 	}
-	if exited {
-		st.State = "exited"
+	switch state {
+	case "exited":
 		st.ExitCode = &j.result.ExitCode
 		st.TimedOut = j.result.TimedOut
 		st.Cancelled = j.cancelled.Load()
+		st.Error = j.err
 		st.DurationMS = j.result.DurationMS
+	case "running":
+		st.DurationMS = time.Since(time.Unix(0, j.runningAt.Load())).Milliseconds()
+	case "queued":
+		st.Ahead = j.ticket.ahead()
 	}
 	return st
 }
@@ -135,6 +155,7 @@ func (j *job) status(offset int64, limit int) jobStatus {
 func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *atomic.Int64, policyFile string, maxOutput, maxJobs int, logger *slog.Logger) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "hostexec", Version: version}, nil)
 	jobs := newJobTable(maxJobs)
+	queues := newLines()
 	destructive := true
 
 	mcp.AddTool(server, &mcp.Tool{Name: "run", Description: runDescription},
@@ -155,11 +176,20 @@ func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *ato
 				log.Warn("run", "decision", "denied", "reason", err)
 				return nil, Result{}, err
 			}
-			log = log.With("path", cmd.Path(), "rule", cmd.Rule())
+			log = log.With("path", cmd.Path(), "rule", cmd.Rule(), "sandboxed", cmd.Sandboxed())
 			// The SDK does not cancel handler contexts when the server stops.
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			stopCancel := context.AfterFunc(shutdown, cancel)
+			turn := queues.join(cmd.queue, cmd.limit)
+			if err := turn.wait(ctx); err != nil {
+				if !stopCancel() {
+					cancelled.Add(1)
+				}
+				log.Info("run", "decision", "allowed", "cancelled_in_line", true)
+				return nil, Result{}, errors.New("cancelled while waiting in line for an earlier command of the same queue")
+			}
+			defer turn.leave()
 			res, err := Run(ctx, cmd, time.Duration(in.TimeoutSeconds)*time.Second, maxOutput)
 			if !stopCancel() {
 				cancelled.Add(1)
@@ -189,37 +219,57 @@ func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *ato
 				log.Warn("start", "decision", "denied", "reason", err)
 				return nil, jobInfo{}, err
 			}
-			j := &job{id: newJobID(), req: req, path: cmd.Path(), rule: cmd.Rule(), started: time.Now(), done: make(chan struct{})}
-			log = log.With("job", j.id, "path", cmd.Path(), "rule", cmd.Rule())
-			// Register before starting, so the limit holds and nothing runs
-			// that poll can't find.
+			j := &job{
+				id: newJobID(), req: req, path: cmd.Path(), rule: cmd.Rule(), sandboxed: cmd.Sandboxed(),
+				submitted: time.Now(), out: &tailBuffer{max: jobBufferBytes}, done: make(chan struct{}),
+			}
+			log = log.With("job", j.id, "path", cmd.Path(), "rule", cmd.Rule(), "sandboxed", cmd.Sandboxed())
+			// The job outlives this call, so it doesn't run under ctx.
+			jobCtx, cancel := context.WithCancel(context.Background())
+			j.cancel = cancel
+			j.ticket = queues.join(cmd.queue, cmd.limit)
 			if err := jobs.add(j); err != nil {
+				j.ticket.leave()
+				cancel()
 				log.Warn("start", "decision", "refused", "reason", err)
 				return nil, jobInfo{}, err
 			}
-			// The job outlives this call, so it doesn't run under ctx.
-			proc, err := startProcess(context.Background(), cmd, time.Duration(in.TimeoutSeconds)*time.Second, &tailBuffer{max: jobBufferBytes})
-			if err != nil {
-				jobs.remove(j.id)
-				log.Error("start", "decision", "error", "error", err)
-				return nil, jobInfo{}, err
-			}
-			jobs.attach(j, proc)
-			running.Add(1)
-			stopCancel := context.AfterFunc(shutdown, j.proc.cancel)
-			go func() {
-				defer running.Done()
-				res := j.proc.wait()
+			stopCancel := context.AfterFunc(shutdown, cancel)
+			finish := func(res Result, err error) {
 				if !stopCancel() {
 					cancelled.Add(1)
 				}
 				j.result = res
+				if err != nil {
+					j.err = err.Error()
+				}
 				j.finished = time.Now()
 				close(j.done)
-				log.Info("job", "exit_code", res.ExitCode, "timed_out", res.TimedOut, "cancelled", j.cancelled.Load(), "duration_ms", res.DurationMS)
+				log.Info("job", "exit_code", res.ExitCode, "timed_out", res.TimedOut, "cancelled", j.cancelled.Load(), "error", j.err, "duration_ms", res.DurationMS)
+			}
+			running.Add(1)
+			go func() {
+				defer running.Done()
+				defer cancel()
+				failed := Result{ExitCode: -1, Rule: j.rule}
+				if err := j.ticket.wait(jobCtx); err != nil {
+					finish(failed, errors.New("stopped while waiting in line"))
+					return
+				}
+				j.runningAt.Store(time.Now().UnixNano())
+				proc, err := startProcess(jobCtx, cmd, time.Duration(in.TimeoutSeconds)*time.Second, j.out)
+				if err != nil {
+					j.ticket.leave()
+					finish(failed, err)
+					return
+				}
+				res := proc.wait()
+				j.ticket.leave()
+				finish(res, nil)
 			}()
-			log.Info("start", "decision", "allowed")
-			return nil, j.info(), nil
+			info := j.info()
+			log.Info("start", "decision", "allowed", "state", info.State, "queued_behind", info.Ahead)
+			return nil, info, nil
 		})
 
 	mcp.AddTool(server, &mcp.Tool{Name: "poll", Description: pollDescription, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
@@ -255,14 +305,14 @@ func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *ato
 			}
 			if !j.exited() {
 				j.cancelled.Store(true)
-				j.proc.cancel()
+				j.cancel()
 				logger.Info("cancel", "job", j.id)
 				select {
 				case <-j.done:
 				case <-ctx.Done():
 				}
 			}
-			total, _ := j.proc.out.size()
+			total, _ := j.out.size()
 			return nil, j.status(max(total-int64(maxOutput), 0), maxOutput), nil
 		})
 
@@ -286,10 +336,15 @@ func newServer(shutdown context.Context, running *sync.WaitGroup, cancelled *ato
 			if err != nil {
 				return nil, policyView{}, err
 			}
-			view := policyView{Path: p.Path, Env: slices.AppendSeq([]string{}, maps.Keys(p.Env)), Rules: []ruleView{}}
+			view := policyView{Path: p.Path, Env: slices.AppendSeq([]string{}, maps.Keys(p.Env)), Queues: map[string]int{}, Rules: []ruleView{}}
 			slices.Sort(view.Env)
+			maps.Copy(view.Queues, p.Queues)
 			for _, r := range p.Rules {
-				view.Rules = append(view.Rules, ruleView{Name: r.Name, Dirs: r.Dirs, Programs: r.Programs, Timeout: r.Timeout.String()})
+				rv := ruleView{Name: r.Name, Dirs: r.Dirs, Programs: []programView{}, Sandbox: r.Sandbox != nil}
+				for _, prog := range r.Programs {
+					rv.Programs = append(rv.Programs, programView{Program: prog.Program, Timeout: prog.Timeout.String(), Queue: prog.Queue})
+				}
+				view.Rules = append(view.Rules, rv)
 			}
 			return nil, view, nil
 		})

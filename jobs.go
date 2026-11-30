@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -21,21 +22,37 @@ const (
 	maxFinished  = 100
 )
 
-// job is a command started by the start tool. proc is set once, under
-// the table's lock, when the program has started; until then the job only
-// holds its place against the limit. result is set before done is closed.
+// job is a command started by the start tool. It waits in its rule's
+// line, runs, and exits. result, err and finished are set before done is
+// closed.
 type job struct {
 	id        string
 	req       Request
 	path      string
 	rule      string
-	started   time.Time
-	proc      *process
+	sandboxed bool
+	submitted time.Time
+	out       *tailBuffer
+	ticket    *ticket
+	cancel    context.CancelFunc
 	cancelled atomic.Bool
+	runningAt atomic.Int64 // UnixNano when it left the line; 0 before
 
 	done     chan struct{}
 	result   Result
+	err      string
 	finished time.Time
+}
+
+func (j *job) state() string {
+	switch {
+	case j.exited():
+		return "exited"
+	case j.runningAt.Load() != 0 || j.ticket.admitted():
+		return "running"
+	default:
+		return "queued"
+	}
 }
 
 func (j *job) exited() bool {
@@ -58,7 +75,7 @@ func newJobTable(maxRunning int) *jobTable {
 	return &jobTable{jobs: map[string]*job{}, maxRunning: maxRunning}
 }
 
-// add registers j, unless maxRunning jobs are already running.
+// add registers j, unless maxRunning jobs are already queued or running.
 func (t *jobTable) add(j *job) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -70,24 +87,10 @@ func (t *jobTable) add(j *job) error {
 		}
 	}
 	if running >= t.maxRunning {
-		return fmt.Errorf("%d jobs are already running, the most hostexec allows; wait for one to finish or cancel one", running)
+		return fmt.Errorf("%d jobs are already queued or running, the most hostexec allows; wait for one to finish or cancel one", running)
 	}
 	t.jobs[j.id] = j
 	return nil
-}
-
-// attach records that j's program has started, which makes j visible.
-func (t *jobTable) attach(j *job, proc *process) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	j.proc = proc
-}
-
-// remove forgets a job whose program could not start.
-func (t *jobTable) remove(id string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	delete(t.jobs, id)
 }
 
 func (t *jobTable) get(id string) (*job, error) {
@@ -95,7 +98,7 @@ func (t *jobTable) get(id string) (*job, error) {
 	defer t.mu.Unlock()
 	t.prune(time.Now())
 	j, ok := t.jobs[id]
-	if !ok || j.proc == nil {
+	if !ok {
 		return nil, fmt.Errorf("no job %q; finished jobs are forgotten after %s", id, keepFinished)
 	}
 	return j, nil
@@ -108,11 +111,9 @@ func (t *jobTable) list() []*job {
 	t.prune(time.Now())
 	jobs := make([]*job, 0, len(t.jobs))
 	for _, j := range t.jobs {
-		if j.proc != nil {
-			jobs = append(jobs, j)
-		}
+		jobs = append(jobs, j)
 	}
-	slices.SortFunc(jobs, func(a, b *job) int { return a.started.Compare(b.started) })
+	slices.SortFunc(jobs, func(a, b *job) int { return a.submitted.Compare(b.submitted) })
 	return jobs
 }
 
