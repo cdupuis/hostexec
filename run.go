@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -40,6 +42,9 @@ type process struct {
 	start  time.Time
 	out    *tailBuffer
 	rule   string
+	// jobTmp is the sandboxed command's own temp directory, removed when
+	// it ends.
+	jobTmp string
 }
 
 func startProcess(ctx context.Context, c Command, timeout time.Duration, out *tailBuffer) (*process, error) {
@@ -49,23 +54,54 @@ func startProcess(ctx context.Context, c Command, timeout time.Duration, out *ta
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 
+	path, args, env, jobTmp := c.path, c.args, c.env, ""
+	if c.sandbox != nil {
+		var err error
+		if jobTmp, err = os.MkdirTemp("", "hostexec-job-"); err != nil {
+			cancel()
+			return nil, err
+		}
+		jobTmp = resolvedPath(jobTmp)
+		argv := c.sandbox.argv(c.path, c.args, jobTmp)
+		path, args = argv[0], argv[1:]
+		env = withEnv(env, "TMPDIR", jobTmp+"/")
+	}
+
 	// One writer for both streams: os/exec then hands the child a single
 	// pipe, so the output keeps its order and Write is never concurrent.
-	cmd := exec.CommandContext(ctx, c.path, c.args...)
+	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = c.dir
-	cmd.Env = c.env
+	cmd.Env = env
 	cmd.Stdout = out
 	cmd.Stderr = out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
 
-	p := &process{cmd: cmd, ctx: ctx, cancel: cancel, start: time.Now(), out: out, rule: c.rule}
+	p := &process{cmd: cmd, ctx: ctx, cancel: cancel, start: time.Now(), out: out, rule: c.rule, jobTmp: jobTmp}
 	if err := cmd.Start(); err != nil {
 		cancel()
+		p.removeJobTmp()
 		return nil, err
 	}
 	return p, nil
+}
+
+func (p *process) removeJobTmp() {
+	if p.jobTmp != "" {
+		_ = os.RemoveAll(p.jobTmp)
+	}
+}
+
+// withEnv returns env with key set to value.
+func withEnv(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, key+"=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, key+"="+value)
 }
 
 // wait blocks until the program exits, then kills anything it left
@@ -76,6 +112,7 @@ func (p *process) wait() Result {
 	// Wait returns once the program exits, but anything it left running in
 	// the background would otherwise outlive the command.
 	_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+	p.removeJobTmp()
 
 	exitCode := -1
 	if p.cmd.ProcessState != nil {

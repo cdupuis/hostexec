@@ -8,8 +8,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,7 +22,7 @@ import (
 
 const usage = `usage:
   hostexec serve [--policy FILE] [--http ADDR] [--max-output BYTES] [--max-jobs N]
-  hostexec check [--policy FILE] --dir DIR -- PROGRAM [ARGS...]
+  hostexec check [--policy FILE] [--profile] --dir DIR -- PROGRAM [ARGS...]
   hostexec version
 
 serve over --http needs HOSTEXEC_TOKEN, the bearer token clients must send.
@@ -126,6 +128,7 @@ func check(args []string) int {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	policyFile := fs.String("policy", defaultPolicyFile(), "policy `file`")
 	dir := fs.String("dir", "", "working `directory` of the request")
+	showProfile := fs.Bool("profile", false, "print the Seatbelt profile and parameters a sandboxed rule uses")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -149,5 +152,33 @@ func check(args []string) int {
 		return 1
 	}
 	fmt.Printf("allowed: %s (rule %s)\n", cmd.Path(), cmd.Rule())
+	if cmd.limit > 0 {
+		fmt.Printf("queue: %s, %d at a time\n", cmd.queue, cmd.limit)
+	}
+	if cmd.sandbox == nil {
+		return 0
+	}
+	fmt.Printf("sandbox: network %s, runs %s\n", cmd.sandbox.network, strings.Join(append([]string{cmd.path}, cmd.args...), " "))
+	if *showProfile {
+		for _, kv := range cmd.sandbox.params {
+			fmt.Printf("param %s=%s\n", kv[0], kv[1])
+		}
+		fmt.Println("param JOBTMP=<a new temp directory per command>")
+		fmt.Print(cmd.sandbox.profile)
+	}
+	// Seatbelt rejects a profile it can't compile only when it runs, so try
+	// it on a program that does nothing.
+	tmp, err := os.MkdirTemp("", "hostexec-check-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "hostexec:", err)
+		return 1
+	}
+	defer os.RemoveAll(tmp)
+	try := cmd.sandbox.argv("/usr/bin/true", nil, resolvedPath(tmp))
+	if out, err := exec.Command(try[0], try[1:]...).CombinedOutput(); err != nil {
+		fmt.Printf("sandbox profile: does not work: %v %s\n", err, strings.TrimSpace(string(out)))
+		return 1
+	}
+	fmt.Println("sandbox profile: works")
 	return 0
 }

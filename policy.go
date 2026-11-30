@@ -29,6 +29,27 @@ type Rule struct {
 	Dirs     []string      `yaml:"dirs"`
 	Programs []string      `yaml:"programs"`
 	Timeout  time.Duration `yaml:"timeout"`
+	// Concurrency is how many commands of this rule run at once; the rest
+	// wait in line. 0 means no limit. Rules with the same Queue share one
+	// line and must agree on the limit.
+	Concurrency int    `yaml:"concurrency"`
+	Queue       string `yaml:"queue"`
+	// Sandbox, when set, runs the rule's commands under a macOS Seatbelt
+	// profile that hostexec generates.
+	Sandbox *Sandbox `yaml:"sandbox"`
+}
+
+// Sandbox is the part of a Seatbelt profile a policy can change.
+type Sandbox struct {
+	// Network is none (the default), localhost, or any.
+	Network string `yaml:"network"`
+	// Write lists more paths commands may write, besides the job's temp
+	// directory, .build, DerivedData and the SwiftPM cache. ./ entries are
+	// relative to the rule directory the command runs in.
+	Write []string `yaml:"write"`
+	// DenyRead lists more paths commands may not read, besides the
+	// built-in list of credential stores.
+	DenyRead []string `yaml:"deny_read"`
 }
 
 // Load reads and validates a policy file. Home directories are expanded,
@@ -86,6 +107,16 @@ func (p *Policy) normalize() error {
 			return fmt.Errorf("%s: %w", label, err)
 		}
 	}
+	limits := map[string]int{}
+	for _, r := range p.Rules {
+		if r.Queue == "" {
+			continue
+		}
+		if n, ok := limits[r.Queue]; ok && n != r.Concurrency {
+			return fmt.Errorf("queue %q: rules sharing it must have the same concurrency, got %d and %d", r.Queue, n, r.Concurrency)
+		}
+		limits[r.Queue] = r.Concurrency
+	}
 	return nil
 }
 
@@ -114,7 +145,55 @@ func (r *Rule) normalize() error {
 	if r.Timeout == 0 {
 		r.Timeout = defaultTimeout
 	}
+	if r.Concurrency < 0 {
+		return fmt.Errorf("concurrency: must be 0 (no limit) or more, got %d", r.Concurrency)
+	}
+	if r.Queue != "" && r.Concurrency == 0 {
+		return errors.New("queue: needs a concurrency limit to share")
+	}
+	if r.Sandbox != nil {
+		if err := r.Sandbox.normalize(); err != nil {
+			return fmt.Errorf("sandbox: %w", err)
+		}
+	}
 	return nil
+}
+
+func (s *Sandbox) normalize() error {
+	switch s.Network {
+	case "":
+		s.Network = "none"
+	case "none", "localhost", "any":
+	default:
+		return fmt.Errorf("network: must be none, localhost or any, got %q", s.Network)
+	}
+	for i, w := range s.Write {
+		if strings.HasPrefix(w, "./") {
+			if rel := filepath.Clean(w); rel == ".." || strings.HasPrefix(rel, "../") {
+				return fmt.Errorf("write[%d]: %q must stay inside the rule directory", i, w)
+			}
+			continue
+		}
+		var err error
+		if s.Write[i], err = absPath(w); err != nil {
+			return fmt.Errorf("write[%d]: %w", i, err)
+		}
+	}
+	for i, d := range s.DenyRead {
+		var err error
+		if s.DenyRead[i], err = absPath(d); err != nil {
+			return fmt.Errorf("deny_read[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// queueKey names the line a rule's commands wait in.
+func (r Rule) queueKey() string {
+	if r.Queue != "" {
+		return "queue " + r.Queue
+	}
+	return "rule " + r.Name
 }
 
 func programEntry(s string) (string, error) {
@@ -162,6 +241,12 @@ type Command struct {
 	env     []string
 	timeout time.Duration
 	rule    string
+	// queue and limit say which line the command waits in; limit 0 means
+	// it doesn't wait.
+	queue string
+	limit int
+	// sandbox is set when the rule asks for Seatbelt.
+	sandbox *seatbelt
 }
 
 // Path is the resolved program file.
@@ -169,6 +254,9 @@ func (c Command) Path() string { return c.path }
 
 // Rule is the name of the rule that allowed the command.
 func (c Command) Rule() string { return c.rule }
+
+// Sandboxed reports whether the command runs under Seatbelt.
+func (c Command) Sandboxed() bool { return c.sandbox != nil }
 
 // DeniedError is the reason Authorize refused a request.
 type DeniedError struct {
@@ -201,19 +289,34 @@ func (p *Policy) Authorize(req Request) (Command, error) {
 	}
 	covered := false
 	for _, r := range p.Rules {
-		if !r.covers(dir) {
+		root, ok := r.covers(dir)
+		if !ok {
 			continue
 		}
 		covered = true
 		if r.allows(prog, dir, p.Path) {
-			return Command{
+			c := Command{
 				path:    prog,
 				args:    req.Args,
 				dir:     dir,
 				env:     p.childEnv(),
 				timeout: r.Timeout,
 				rule:    r.Name,
-			}, nil
+				queue:   r.queueKey(),
+				limit:   r.Concurrency,
+			}
+			if r.Sandbox != nil {
+				if !seatbeltSupported {
+					return deny("rule %s asks for a sandbox, which needs macOS", r.Name)
+				}
+				sb, err := newSeatbelt(*r.Sandbox, root)
+				if err != nil {
+					return deny("rule %s sandbox: %v", r.Name, err)
+				}
+				c.sandbox = sb
+				c.args = sb.adjustArgs(prog, c.args)
+			}
+			return c, nil
 		}
 	}
 	if !covered {
@@ -222,13 +325,15 @@ func (p *Policy) Authorize(req Request) (Command, error) {
 	return deny("no rule allows %s in %s", prog, dir)
 }
 
-func (r Rule) covers(dir string) bool {
+// covers reports whether dir is in one of the rule's dirs, and returns
+// that directory's real path.
+func (r Rule) covers(dir string) (string, bool) {
 	for _, d := range r.Dirs {
 		if real, err := filepath.EvalSymlinks(d); err == nil && within(dir, real) {
-			return true
+			return real, true
 		}
 	}
-	return false
+	return "", false
 }
 
 func within(dir, root string) bool {

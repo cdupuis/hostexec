@@ -21,6 +21,13 @@ rules:
     # matches. ./ entries resolve against the directory of the request.
     programs: [swift, xcodebuild, ./scripts/test-fast]
     timeout: 45m
+    # One build or test run at a time; the others wait in line.
+    concurrency: 1
+    # Optional, macOS only: run under a Seatbelt profile. No network,
+    # writes limited to the build output, credential stores unreadable.
+    # sandbox:
+    #   network: none
+    #   write: [./Generated]
 
   - name: git
     dirs: [~/src]

@@ -53,6 +53,56 @@ To test a policy without running anything:
 hostexec check --dir ~/src/narwhal -- swift test
 ```
 
+### One build at a time
+
+A rule's `concurrency` caps how many of its commands run at once. The rest wait in line, in the order they arrived, and the timeout only starts once a command leaves the line. To share one line between rules, for example two checkouts that both run `swift`, give them the same `queue` and the same `concurrency`:
+
+```yaml
+rules:
+  - name: narwhal
+    dirs: [~/src/narwhal]
+    programs: [swift, xcodebuild, ./scripts/test-fast]
+    timeout: 45m
+    concurrency: 1
+    queue: swift
+  - name: narwhal-review
+    dirs: [~/src/narwhal-review]
+    programs: [swift, ./scripts/test-fast]
+    concurrency: 1
+    queue: swift
+```
+
+A `run` call waits for its turn before it starts, which counts against the client's own timeout. A job from `start` returns at once with `state` `queued`, and `poll` shows `queued_behind`, the number of commands ahead of it. `cancel` takes a queued job out of the line. Without `concurrency`, commands never wait.
+
+### Sandbox commands with Seatbelt (optional)
+
+On macOS, a rule's `sandbox` block runs its commands under a Seatbelt profile that hostexec generates. The profile is never read from a file, and every path goes in as a `-D` parameter to `sandbox-exec` rather than into the profile's text. A sandboxed command, and everything it starts:
+
+- can't reach the network, except Unix sockets (`network: localhost` also allows localhost, `network: any` allows everything);
+- can only write its own temp directory (its `TMPDIR`, removed when it ends), the rule directory's `.build`, Xcode's DerivedData, the SwiftPM cache, `/private/var/folders`, and the paths in `write`;
+- can't write the rule directory's `.git`, any `.git/hooks` or `.git/config`, or `~/Library/LaunchAgents`, even below a writable path;
+- can't read `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.config/gh`, `~/.docker`, `~/.kube`, `~/.gnupg`, `~/.netrc`, the keychains, cookies, or Safari, Chrome, Firefox, Mail and Messages data, or the paths in `deny_read`;
+- can't send Apple Events, run `open`, `osascript`, `launchctl` or `sudo`, or reach LaunchServices, the keychain service or the clipboard, which are the ways to get code run outside the sandbox.
+
+```yaml
+rules:
+  - name: narwhal
+    dirs: [~/src/narwhal]
+    programs: [swift, ./scripts/test-fast]
+    sandbox:
+      network: none            # none (default), localhost or any
+      write: [./Generated]     # ./ is relative to the rule directory
+      deny_read: [~/Work/secrets]
+```
+
+`sandbox: {}` turns it on with the defaults. Without a `sandbox` block, nothing changes.
+
+SwiftPM sandboxes manifests and plugins itself, and macOS doesn't let a sandboxed process start a second sandbox. So when the program is `swift` with `build`, `test`, `run` or `package`, hostexec adds `--disable-sandbox`. It can't do that inside a script: a script like `scripts/test-fast` has to pass `--disable-sandbox` to `swift` itself, or the agent passes it as an argument the script forwards. With `network: none`, dependencies must already be resolved, so resolve them once from a rule with `network: any` or from your own terminal.
+
+`hostexec check` shows whether a command would be sandboxed and runs `/usr/bin/true` under its profile, so a profile that macOS rejects shows up before an agent hits it. `--profile` prints the profile and its parameters. When a build fails under the sandbox, `log stream --predicate 'sender == "Sandbox"'` shows what Seatbelt denied.
+
+The profile starts from `allow default` and denies only the operations above, so it limits damage without being a security boundary: it does nothing about a kernel or Seatbelt bug, about writes to source files the build may touch, or about what the agent can do to a directory mounted into its sandbox without hostexec. `sandbox-exec` is deprecated in its man page, but macOS still ships it and SwiftPM uses it. This profile has not been tried with `swift build`, `swift test` or `xcodebuild` on a Mac yet; run `hostexec check` and one build before relying on it.
+
 ## Run it
 
 ```sh
@@ -117,11 +167,11 @@ The `dir` the agent passes is a path on the host. In a sandbox that mounts a hos
 
 For a long build or test run, an MCP client may give up before the call returns. Start it as a job instead:
 
-- `start` takes the same arguments as `run`, and the policy decides it the same way. It returns at once with the job's `id`.
-- `poll` takes the `id` and an `offset` into the output: 0 the first time, then the `next_offset` of the previous poll, so each poll returns only new output, up to `--max-output` bytes. With `wait_seconds` (up to 60) it waits for the job to finish before answering. `more` is true when output past `next_offset` is already waiting. Once `state` is `exited`, `exit_code`, `timed_out` and `duration_ms` are set.
+- `start` takes the same arguments as `run`, and the policy decides it the same way. It returns at once with the job's `id`, and `state` `queued` when it waits for another command of its rule.
+- `poll` takes the `id` and an `offset` into the output: 0 the first time, then the `next_offset` of the previous poll, so each poll returns only new output, up to `--max-output` bytes. With `wait_seconds` (up to 60) it waits for the job to finish before answering. `more` is true when output past `next_offset` is already waiting. Once `state` is `exited`, `exit_code`, `timed_out` and `duration_ms` are set, and `error` says why when the program never ran.
 - `cancel` stops a job and everything it started, and returns its final state.
 - `jobs` lists the jobs hostexec remembers.
 
-A job keeps the last MiB of its output; a poll from an offset that has since been dropped says how many bytes it skipped. At most 8 jobs run at once (`--max-jobs`). Finished jobs are forgotten after an hour, or when more than 100 have piled up. Jobs live in hostexec's memory, so they end when hostexec stops, with the same process-group kill as `run`.
+A job keeps the last MiB of its output; a poll from an offset that has since been dropped says how many bytes it skipped. At most 8 jobs are queued or running at once (`--max-jobs`). Finished jobs are forgotten after an hour, or when more than 100 have piled up. Jobs live in hostexec's memory, so they end when hostexec stops, with the same process-group kill as `run`.
 
 hostexec runs on macOS and Linux.

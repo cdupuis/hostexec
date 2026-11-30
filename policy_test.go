@@ -166,6 +166,13 @@ func TestLoadRejectsInvalidPolicies(t *testing.T) {
 		{"timeout without a unit", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    timeout: 45\n", "45"},
 		{"relative path entry", "path: [bin]\nrules: []\n", "path[0]"},
 		{"empty file", "", "empty"},
+		{"negative concurrency", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    concurrency: -1\n", "concurrency"},
+		{"queue without a limit", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    queue: q\n", "queue"},
+		{"queue with two limits", "rules:\n  - {dirs: [/a], programs: [swift], queue: q, concurrency: 1}\n  - {dirs: [/b], programs: [swift], queue: q, concurrency: 2}\n", `queue "q"`},
+		{"unknown network mode", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    sandbox: {network: lan}\n", "sandbox: network"},
+		{"write outside the dir", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    sandbox: {write: [./../x]}\n", "sandbox: write[0]"},
+		{"relative deny_read", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    sandbox: {deny_read: [secrets]}\n", "sandbox: deny_read[0]"},
+		{"unknown sandbox key", "rules:\n  - dirs: [/src]\n    programs: [swift]\n    sandbox: {preset: x}\n", "preset"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

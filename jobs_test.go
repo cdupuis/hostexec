@@ -186,7 +186,7 @@ func TestUnknownJobIsAToolError(t *testing.T) {
 func TestStartRefusesMoreThanMaxJobs(t *testing.T) {
 	s := newJobServer(t, `sleep 30`, 1)
 	first := s.start(t)
-	if res := s.call(t, "start", map[string]any{"program": "./job.sh", "dir": s.dir}); !res.IsError || !strings.Contains(toolText(res), "already running") {
+	if res := s.call(t, "start", map[string]any{"program": "./job.sh", "dir": s.dir}); !res.IsError || !strings.Contains(toolText(res), "already queued or running") {
 		t.Fatalf("second start got error %v with %q", res.IsError, toolText(res))
 	}
 	s.call(t, "cancel", map[string]any{"id": first.ID})
